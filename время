@@ -1,0 +1,294 @@
+import cv2
+import numpy as np
+import pandas as pd
+from datetime import datetime
+import argparse
+import os
+
+class FallTimeAnalyzer:
+    def init(self, video_path, start_height_px, end_height_px, fps=240)
+    
+        self.video_path = video_path
+        self.start_line = start_height_px
+        self.end_line = end_height_px
+        self.fps = fps
+        self.frame_time_ms = 1000 / fps  # время одного кадра в мс
+        
+        self.min_contour_area = 100 
+        self.max_contour_area = 5000  # максимальная площадь контура
+        self.bg_subtractor = cv2.createBackgroundSubtractorMOG2 
+           ( history=100, varThreshold=25, detectShadows=False)
+        
+        self.results = []
+        
+    def detect_object(self, frame, debug=False):
+        """
+        Детектирование падающего объекта в кадре
+        
+        Returns:
+            Центр масс объекта (x, y) или None, если объект не найден
+        """
+        
+        fg_mask = self.bg_subtractor.apply(frame)
+        
+        kernel = np.ones((3, 3), np.uint8)
+        fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, kernel)
+        fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel)
+        
+    
+        _, thresh = cv2.threshold(fg_mask, 127, 255, cv2.THRESH_BINARY)
+        
+        if debug:
+            cv2.imshow('Foreground Mask', thresh)
+        
+        contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        
+        if not contours:
+            return None
+        
+        largest_contour = max(contours, key=cv2.contourArea)
+        area = cv2.contourArea(largest_contour)
+        
+        if area < self.min_contour_area or area > self.max_contour_area:
+            return None
+        
+        M = cv2.moments(largest_contour)
+        if M["m00"] == 0:
+            return None
+            
+        cX = int(M["m10"] / M["m00"])
+        cY = int(M["m01"] / M["m00"])
+        
+        return (cX, cY)
+    
+    def analyze_video(self, output_dir="output", debug_mode=False):
+        """
+        Основной метод анализа видео
+        
+        Returns:
+            DataFrame с результатами измерений
+        """
+        print(f"Начинаю анализ видео: {self.video_path}")
+        print(f"FPS: {self.fps}, Время кадра: {self.frame_time_ms:.2f} мс")
+      
+        if not os.path.exists(output_dir):
+            os.makedirs(output_dir)
+        
+        cap = cv2.VideoCapture(self.video_path)
+        if not cap.isOpened():
+            raise ValueError(f"Не удалось открыть видеофайл: {self.video_path}")
+        
+        actual_fps = cap.get(cv2.CAP_PROP_FPS)
+        if actual_fps > 0:
+            self.fps = actual_fps
+            self.frame_time_ms = 1000 / self.fps
+            print(f"Реальный FPS видео: {actual_fps:.2f}")
+        
+        frame_count = 0
+        object_found = False
+        start_frame = None
+        end_frame = None
+trajectory = [] 
+        
+        start_line_crossed = False
+        end_line_crossed = False
+        
+        if debug_mode:
+            cv2.namedWindow('Analysis', cv2.WINDOW_NORMAL)
+        
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            
+            frame_count += 1
+            
+            
+            center = self.detect_object(frame, debug=debug_mode)
+            
+            height, width = frame.shape[:2]
+            cv2.line(frame, (0, self.start_line), (width, self.start_line), 
+                    (0, 255, 0), 2)  # зеленая линия - старт
+            cv2.line(frame, (0, self.end_line), (width, self.end_line), 
+                    (0, 0, 255), 2)  # красная линия - финиш
+            
+            if center is not None:
+                x, y = center
+                trajectory.append((frame_count, x, y))
+                
+                cv2.circle(frame, (x, y), 5, (255, 0, 0), -1)
+                cv2.putText(frame, f"({x},{y})", (x+10, y-10), 
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 2)
+                
+                if not start_line_crossed and y > self.start_line:
+                    start_frame = frame_count
+                    start_line_crossed = True
+                    print(f"Старт: кадр {start_frame}")
+                
+                if start_line_crossed and not end_line_crossed and y > self.end_line:
+                    end_frame = frame_count
+                    end_line_crossed = True
+                    print(f"Финиш: кадр {end_frame}")
+                    
+                    if start_frame is not None:
+                        fall_frames = end_frame - start_frame
+                        fall_time_ms = fall_frames * self.frame_time_ms
+                        
+                        result = {
+                            'video_file': os.path.basename(self.video_path),
+                            'start_frame': start_frame,
+                            'end_frame': end_frame,
+                            'total_frames': fall_frames,
+                            'fall_time_ms': round(fall_time_ms, 2),
+                            'fps': self.fps,
+                            'frame_time_ms': round(self.frame_time_ms, 3),
+                            'detection_confidence': len(trajectory) / fall_frames if fall_frames > 0 else 0
+                        }
+                        self.results.append(result)
+                        print(f"Время падения: {fall_time_ms:.2f} мс")
+                        break  
+            
+            if debug_mode:
+                cv2.imshow('Analysis', frame)
+                if cv2.waitKey(1) & 0xFF == ord('q'):
+                    break
+        
+        cap.release()
+        if debug_mode:
+            cv2.destroyAllWindows()
+        
+        # Если объект не был детектирован, пробуем альтернативный метод
+        if not self.results and len(trajectory) > 0:
+            print("Попытка альтернативного анализа по траектории...")
+            self.alternative_analysis(trajectory)
+        
+       
+        return self.save_results(output_dir)
+    
+    def alternative_analysis(self, trajectory):
+        """
+        Альтернативный метод анализа для сложных случаев
+        """
+        if len(trajectory) < 2:
+            return
+        
+        frames, xs, ys = zip(*trajectory)
+ys = np.array(ys)
+        frames = np.array(frames)
+        
+        diffs = np.diff(ys)
+        if len(diffs) == 0:
+            return
+            
+        threshold = np.mean(diffs) + 2 * np.std(diffs)
+        fall_start_idx = np.where(diffs > threshold)[0]
+        
+        if len(fall_start_idx) > 0:
+            start_idx = fall_start_idx[0]
+            start_frame = frames[start_idx]
+            
+  
+            end_idx = np.where(ys > self.end_line)[0]
+            if len(end_idx) > 0:
+                end_frame = end_idx[0]
+                
+                fall_time_ms = (end_frame - start_frame) * self.frame_time_ms
+                
+                result = {
+                    'video_file': os.path.basename(self.video_path),
+                    'start_frame': start_frame,
+                    'end_frame': end_frame,
+                    'total_frames': end_frame - start_frame,
+                    'fall_time_ms': round(fall_time_ms, 2),
+                    'fps': self.fps,
+                    'frame_time_ms': round(self.frame_time_ms, 3),
+                    'detection_confidence': 0.5,  # низкая уверенность
+                    'method': 'alternative'
+                }
+                self.results.append(result)
+                print(f"Альтернативный метод: {fall_time_ms:.2f} мс")
+    
+    def save_results(self, output_dir):
+        """
+        Сохранение результатов в CSV и Excel
+        """
+        if not self.results:
+            print("Результаты не найдены!")
+            return None
+        
+       
+        df = pd.DataFrame(self.results)
+      
+      
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        
+        csv_path = os.path.join(output_dir, f"results_{timestamp}.csv")
+        excel_path = os.path.join(output_dir, f"results_{timestamp}.xlsx")
+        
+        df.to_csv(csv_path, index=False, encoding='utf-8')
+        df.to_excel(excel_path, index=False)
+        
+        print(f"Результаты сохранены:")
+        print(f"CSV: {csv_path}")
+        print(f"Excel: {excel_path}")
+        print("\nСтатистика:")
+        print(df.describe())
+        
+        return df
+
+
+def batch_process_videos(video_dir, start_line, end_line, output_dir="batch_output"):
+    """
+    Пакетная обработка нескольких видео
+    """
+    import glob
+    
+    if not os.path.exists(output_dir):
+        os.makedirs(output_dir)
+    
+    video_files = glob.glob(os.path.join(video_dir, "*.mp4")) + \
+                  glob.glob(os.path.join(video_dir, "*.avi")) + \
+                  glob.glob(os.path.join(video_dir, "*.mov"))
+    
+    all_results = []
+    
+    for video_file in video_files:
+        print(f"\nОбработка: {video_file}")
+        try:
+            analyzer = FallTimeAnalyzer(video_file, start_line, end_line)
+            df = analyzer.analyze_video(output_dir=output_dir, debug_mode=False)
+            if df is not None:
+                all_results.append(df)
+        except Exception as e:
+            print(f"Ошибка при обработке {video_file}: {str(e)}")
+  
+    if all_results:
+        final_df = pd.concat(all_results, ignore_index=True)
+        final_path = os.path.join(output_dir, "combined_results.xlsx")
+        final_df.to_excel(final_path, index=False)
+        print(f"\nВсе результаты объединены в: {final_path}")
+    
+    return all_results
+if name == "main":
+    parser = argparse.ArgumentParser(description='Анализ времени падения объектов на видео')
+    parser.add_argument('--video', type=str, help='Путь к видеофайлу')
+    parser.add_argument('--start', type=int, required=True, help='Высота стартовой линии в пикселях')
+    parser.add_argument('--end', type=int, required=True, help='Высота финишной линии в пикселях')
+    parser.add_argument('--fps', type=float, default=240, help='Кадровая частота (по умолчанию 240)')
+    parser.add_argument('--batch', type=str, help='Папка с видео для пакетной обработки')
+    parser.add_argument('--debug', action='store_true', help='Режим отладки с визуализацией')
+    parser.add_argument('--output', type=str, default='output', help='Папка для результатов')
+    
+    args = parser.parse_args()
+    
+    if args.batch:
+        # Пакетная обработка
+        print(f"Пакетная обработка видео из: {args.batch}")
+        batch_process_videos(args.batch, args.start, args.end, args.output)
+    elif args.video:
+        # Обработка одного видео
+        analyzer = FallTimeAnalyzer(args.video, args.start, args.end, args.fps)
+        analyzer.analyze_video(output_dir=args.output, debug_mode=args.debug)
+    else:
+        print("Необходимо указать либо --video, либо --batch")
+        parser.print_help()
